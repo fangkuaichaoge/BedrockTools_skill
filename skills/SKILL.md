@@ -1,6 +1,6 @@
 ---
 name: bedrock-pe-modding
-description: "Develop native mods and hooks for Minecraft Bedrock (PE) Android arm64 by following the exact techniques used in the open-source BedrockTools project. Use when the user wants to: hook, patch, or mod libminecraftpe.so; write a LeviLauncher / preloader native mod (.so); turn a desired feature into concrete game-function hooks; decide between inline hooks, vtable hooks, and direct byte patches; extract or verify ARM64 byte signatures; build an arm64-v8a Android .so with NDK + CMake or xmake; package a mod (manifest.json / .levipack); port a mod to a new Bedrock version or make it run on unlisted builds (runtime address resolution); follow the end-to-end mod workflow (feature, bug, crash, version, release, hand-over to the user for testing); decide what to build and which route to take; draw your own 3D geometry in the world (panels, labels, icons); embed a class-shape dex plus a WebView page UI; pin one game build with a build-id + RVA signature profile; rewrite geometry at a vanilla draw callsite; drive vanilla container screens or a server-side open session; build a launcher-HUD settings UI; capture a session timeline or author cinematic camera paths; embed an ImGui editor; or understand Bedrock PE internals such as tick, render, FOV, packet, attack, screen, weather, time, skin, and UI hooks. Not for Java/Spigot/Forge mods or for non-Bedrock ELF targets without adaptation."
+description: "Develop native mods and hooks for Minecraft Bedrock (PE) Android arm64 by following the exact techniques used in the open-source BedrockTools project. Use when the user wants to: hook, patch, or mod libminecraftpe.so; write a LeviLauncher / preloader native mod (.so); turn a desired feature into concrete game-function hooks; decide between inline hooks, vtable hooks, and direct byte patches; extract or verify ARM64 byte signatures; build an arm64-v8a Android .so with NDK + CMake or xmake; package a mod (manifest.json / .levipack); port a mod to a new Bedrock version or make it run on unlisted builds (runtime address resolution); port to a build whose RTTI class names were stripped (find vtables, slots and fields without names, and derive new signatures for rewritten functions); follow the end-to-end mod workflow (feature, bug, crash, version, release, hand-over to the user for testing); decide what to build and which route to take; draw your own 3D geometry in the world (panels, labels, icons); embed a class-shape dex plus a WebView page UI; pin one game build with a build-id + RVA signature profile; rewrite geometry at a vanilla draw callsite; drive vanilla container screens or a server-side open session; build a launcher-HUD settings UI; capture a session timeline or author cinematic camera paths; embed an ImGui editor; or understand Bedrock PE internals such as tick, render, FOV, packet, attack, screen, weather, time, skin, and UI hooks. Not for Java/Spigot/Forge mods or for non-Bedrock ELF targets without adaptation."
 ---
 
 # Bedrock PE Native Modding (BedrockTools patterns)
@@ -32,6 +32,15 @@ design to fill in before writing code.
 For "the mod does not work on game version N": check the build gate first, then
 `references/runtime-build-resolution.md` (supporting builds you do not have) or
 `references/porting-a-live-mod.md` (adding a build you do have).
+
+**If the new build has no RTTI class names** - the typeinfo pointer at `[address point - 8]` is
+zeroed for every game class - neither of those works as written: the name-based resolver finds
+nothing, so that build needs a baked column. Read
+`references/porting-to-a-build-without-rtti.md`: how to recognise the stripped build (and why a
+zeroed typeinfo word is still a valid address point), how to identify a vtable by its slot bodies,
+how to prove a field from the accessor that reads it rather than from a whole-text displacement
+vote, how to derive a per-build signature with a mask ladder when the old one no longer matches, and
+how to read a rewritten function's return path before declaring its prototype.
 
 ## Workspace layout — one task, one folder
 
@@ -120,6 +129,25 @@ silently did nothing.
     it now instead of starting a long verification detour. If the user asks "what are you doing?",
     drop the tangent. If they decline to send an artifact, do not ask again until a test fails.
     See `references/workflow-playbook.md` §9.
+ 16. **A build with no RTTI class names cannot be resolved by name - bake its column.** When the
+     typeinfo pointer at `[address point - 8]` is zeroed for every game class, the name-based
+     resolver finds nothing and the mod installs nothing. Identify vtables by their slot bodies
+     instead, prove each field from the accessor that reads it (a whole-`.text` displacement vote
+     cannot tell which class an offset belongs to, and a class that grew reuses old offsets for new
+     fields), and generate a per-build signature with a mask ladder rather than intersecting builds.
+     Read a rewritten function's return path before declaring its prototype: an sret result arrives
+     in X8, not as a trailing argument, and a wrong register there writes through a wild pointer.
+     See `references/porting-to-a-build-without-rtti.md`.
+ 17. **A crash on first call into a newly ported function is usually a prototype, not an address.**
+     Before blaming the address, decode the instructions that set X0/X1 before the `RET` or tail
+     call, and check whether the function dispatches on a stored kind word whose table holds null
+     entries. Prefer a helper the function wraps over the wrapper itself: a `{pointer, length}`
+     accessor needs no buffer, constructs nothing and cannot leak.
+ 18. **Verify the legacy builds were not touched by a port.** Diff the pre-port columns of every
+     per-build declaration against a backup and replay the runtime resolver on the old libraries;
+     each must still resolve to its own profile with every value equal to the baked column. A port
+     that changes a legacy value breaks a build the user already has working, and nothing in the new
+     build's verification would notice.
 
 ## Tool selection — read this before analyzing anything
 
@@ -415,6 +443,14 @@ subscribe through the runtime ABI with `RuntimeListener<Event>`.
   agree), functions by signature or vtable slot, choosing the layout profile by a strict
   displacement-preserving code probe (exactly one profile or nothing), cross-checks, proving it on
   a holdout build, generator and replay rules, and what to tell the user.
+- `references/porting-to-a-build-without-rtti.md` - **a build that stripped the RTTI class names**:
+  recognising it (the typeinfo word is zeroed in place, and a zeroed word is still a valid address
+  point), identifying a vtable by its slot bodies and a pure-getter census, proving a field from the
+  accessor that reads it instead of a whole-text displacement vote, deriving a per-build signature
+  with a mask ladder when the old one no longer matches, reading a rewritten function's return path
+  before declaring its prototype (the sret-in-X8 trap, and why to prefer the helper over the
+  wrapper), guarding a dispatch on a stored kind word, making the runtime reads of a class name
+  safe, and gating/verifying a stripped build without touching the legacy columns.
 
 - `HOOK_TUTORIAL.md` (workspace root) — full user-facing tutorial: feature ->
   game function -> locate -> verify -> hook -> compile -> package -> deploy.
