@@ -32,20 +32,60 @@ valid builds or waves through unknown ones.
 3. Mask only what legitimately moves between builds: PC-relative immediates by instruction class
    (direct branches, address-generation pairs, conditional branches, test-and-branch, literal
    loads). Keep register allocation, stack frame shape and call structure fixed.
-4. Anchor on the longest fixed run, then require **exactly one hit, at the expected address**.
-   If it hits twice, lengthen or pick a different window; never loosen the pattern.
-5. Emit the table and an evidence file (window, masked bytes, hit list) from the generator. A
+4. Stop a short function's window at its first return, unconditional branch, or indirect branch:
+   bytes after its end belong to unrelated code and make the pattern fragile.
+5. Anchor on the longest fixed run and require the recorded address to match. Record the global
+   hit count as diagnostic evidence. Require **exactly one hit** only when the pattern is also a
+   locator for an unknown image; a confirmation pattern on an exact-build profile may occur in
+   other short bodies because build identity and the baked address already select it.
+6. Emit the table and an evidence file (window, masked bytes, hit counts) from the generator. A
    hand-edited table is already stale.
+
+### Confirmation patterns are not search signatures
+
+Keep the two jobs separate:
+
+- A **search signature** chooses an address in an image whose layout is not known. It must be
+  unique across the executable segments of every image where it is used to search.
+- A **pinned confirmation pattern** checks that the bytes at an already chosen address still
+  belong to the expected routine. The exact build identity fixes the layout; the address was
+  baked from evidence. Short leaf or forwarder bodies may produce thousands of harmless global
+  matches. That does not weaken a check at the known address, and forcing uniqueness by loosening
+  the pattern would weaken it.
+
+Never reuse a non-unique confirmation pattern as a portable locator. Never relax the build-id
+gate because the pattern also happened to hit another image.
+
+### One typed ledger, several proofs
+
+Keep the declarations read by production code and parsed by the generator in one source rather
+than maintaining parallel hand-edited tables. Give entries explicit kinds so each one drives the
+right proof:
+
+- **Callable entry** — name and image-relative address. Emit the runtime confirmation pattern.
+- **Virtual slot** — table address, slot offset, and expected target. The generator checks the
+  relocation addend at that table slot.
+- **Object type** — table address and constructing routine. The generator decodes address
+  materialisation in the constructor body and requires it to store that table address.
+- **Direct call edge** — caller and expected callee. The generator decodes direct branch targets
+  in the caller and requires the edge to exist.
+
+The same rows can then emit runtime checks, generated constants, and a human-readable evidence
+report. A stale slot or a wrong object identification cannot hide behind a green function-pattern
+table, and a hand edit to one output cannot drift from the source ledger.
 
 ## Verifying it independently
 
 A generator that shares code with the runtime proves nothing. Verify with a second pass that:
 
 - re-derives its own mask sets and scans only executable load segments;
-- asserts one hit per entry at the recorded address;
+- asserts that every entry matches at its recorded address, and additionally asserts exactly one
+  hit when that pattern is also used as a locator for an unknown image;
 - proves **identity** where the binary keeps relocations: walk the relative relocations to show
   the function is reachable from the documented vtable address point and slot; where a typeinfo
   name exists, match it;
+- for slots, object types, and recorded direct call edges, independently checks the relocation
+  target, the constructor's stored table address, and the decoded branch target respectively;
 - records the sha256 of the image the table was generated from.
 
 At runtime the check is cheap: resolve the image base, confirm the address lies inside an
@@ -57,6 +97,12 @@ only when it equals the recorded address. Nothing else.
 - Check **every** entry before installing the first hook. All-or-nothing: on any mismatch log one
   line naming it, install nothing, return failure. A partially installed hook set is worse than
   none.
+- One narrow coexistence exception is allowed for a long pinned confirmation pattern on an exact
+  build: if every mismatching instruction lies inside the first few entry instructions, classify
+  it as another component's entry hook, log that it was already hooked, and tolerate it. Any
+  mismatch later in the body fails the whole install. The window must be long enough that the
+  entry-only mismatch cannot hide a changed function, and the exception never turns the pattern
+  into a locator.
 - Identify every engine object by its vtable address point before reading a field or calling a
   slot; identify every function pointer by the executable-range test.
 - Fail open per feature: a missing entry disables its feature, not the process.
@@ -71,15 +117,20 @@ only when it equals the recorded address. Nothing else.
   the independent verifier on the new image.
 - Diff the two tables: entries that changed shape (not just address) need their **callers** read
   again, because the ABI may have moved too.
-- Prove the new build with a holdout: the table must hit exactly once in an image it was not
-  generated from only if you deliberately generated it there; otherwise the gate should refuse.
+- Prove the new build with a holdout: an image not listed in the profile must be refused by the
+  exact build-id gate regardless of incidental pattern matches. A newly generated profile is
+  verified on its own image, and the legacy profiles are replayed to show they stayed untouched.
 
 ## Checklist
 
 1. Build id captured from the mapped image (not from the file on disk).
-2. Every entry has evidence (caller/slot/argument setup), a window and a unique hit.
-3. Independent verifier passes; identity proven by relocation and/or typeinfo.
-4. All entries checked before the first hook; failure installs nothing and logs the name.
+2. Every entry has evidence (caller/slot/argument setup), a window, and a confirmed match at the
+   recorded address; uniqueness is required only when it also locates an unknown image.
+3. Independent verifier passes; identity is proven by relocation, stored table address, decoded
+   call edge, and/or typeinfo as applicable.
+4. All entries checked before the first hook; failure installs nothing and logs the name. Any
+   tolerated entry-only overwrite is explicit in the log and confined to the prologue of a long
+   pinned pattern.
 5. Every object read is vtable-checked; every call target is exec-range-checked.
 6. Exceptions never cross a lifecycle or detour boundary.
 7. A second build gets its own table, generated and verified independently.

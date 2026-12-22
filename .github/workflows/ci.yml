@@ -1,0 +1,28 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Python syntax check
+        run: python -m py_compile skills/scripts/*.py
+
+      - name: Skill frontmatter check
+        run: |
+          head -3 skills/SKILL.md | grep -q '^---$'
+          grep -q '^name: bedrock-pe-modding$' skills/SKILL.md
+
+      - name: CLI smoke test
+        run: |
+          python skills/scripts/verify_signatures.py --help > /dev/null
+          python skills/scripts/package_levipack.py --help > /dev/null

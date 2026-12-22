@@ -1,0 +1,30 @@
+# Build artifacts
+build/
+*.so
+*.o
+*.a
+__pycache__/
+*.pyc
+
+# Reverse-engineering databases / dumps
+*.i64
+*.id0
+*.id1
+*.nam
+*.til
+ida_work/
+*.log
+
+# Generated reports (regenerate with scripts/)
+**/sig_verify_report.json
+**/elf_facts.json
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local environment
+.env
+*.local

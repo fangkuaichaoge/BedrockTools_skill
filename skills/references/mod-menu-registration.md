@@ -110,6 +110,15 @@ Practical notes:
 
 * `Radio` needs its option list from the newer schema API; a `SliderInt` with a described range
   in the label ("0 grid / 1 list / 2 list no panel") is simpler and works everywhere.
+* Treat richer host capabilities as optional. Require only the minimal registration and
+  unregistration entry points. If optional publishing or drawing symbols are absent, or the host
+  rejects a richer schema, keep the already registered simple settings list working and log the
+  downgrade instead of failing the module.
+* When optional host symbols are not globally visible, resolve them from the already-loaded host
+  image, located by its loaded path. Never load a second copy of the host just to look them up.
+* After an accepted setting change, republish the schema derived from the same settings table so
+  the host reflects canonicalized and clamped values. Keep registration, schema publication, and
+  draw submission behind separate capability checks.
 * Keep the callback bodies allocation-light and exception-free; they run on the menu's thread.
 * Every config the user can change should have an in-memory default that matches its declared
   default, or the first frame and the first menu visit disagree.

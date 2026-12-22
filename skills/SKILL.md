@@ -1,6 +1,6 @@
 ---
 name: bedrock-pe-modding
-description: "Develop native mods and hooks for Minecraft Bedrock (PE) Android arm64 by following the exact techniques used in the open-source BedrockTools project. Use when the user wants to: hook, patch, or mod libminecraftpe.so; write a LeviLauncher / preloader native mod (.so); turn a desired feature into concrete game-function hooks; decide between inline hooks, vtable hooks, and direct byte patches; extract or verify ARM64 byte signatures; build an arm64-v8a Android .so with NDK + CMake or xmake; package a mod (manifest.json / .levipack); port a mod to a new Bedrock version or make it run on unlisted builds (runtime address resolution); port to a build whose RTTI class names were stripped (find vtables, slots and fields without names, and derive new signatures for rewritten functions); follow the end-to-end mod workflow (feature, bug, crash, version, release, hand-over to the user for testing); decide what to build and which route to take; draw your own 3D geometry in the world (panels, labels, icons); embed a class-shape dex plus a WebView page UI; pin one game build with a build-id + RVA signature profile; rewrite geometry at a vanilla draw callsite; drive vanilla container screens or a server-side open session; build a launcher-HUD settings UI; capture a session timeline or author cinematic camera paths; embed an ImGui editor; or understand Bedrock PE internals such as tick, render, FOV, packet, attack, screen, weather, time, skin, and UI hooks. Not for Java/Spigot/Forge mods or for non-Bedrock ELF targets without adaptation."
+description: "Develop native mods and hooks for Minecraft Bedrock (PE) Android arm64 by following the exact techniques used in the open-source BedrockTools project. Use when the user wants to: hook, patch, or mod libminecraftpe.so; write a LeviLauncher / preloader native mod (.so); turn a desired feature into concrete game-function hooks; decide between inline hooks, vtable hooks, and direct byte patches; extract or verify ARM64 byte signatures; build an arm64-v8a Android .so with NDK + CMake or xmake; package a mod (manifest.json / .levipack); port a mod to a new Bedrock version or make it run on unlisted builds (runtime address resolution); port to a build whose RTTI class names were stripped (find vtables, slots and fields without names, and derive new signatures for rewritten functions); follow the end-to-end mod workflow (feature, bug, crash, version, release, hand-over to the user for testing); decide what to build and which route to take; draw your own 3D geometry in the world (panels, labels, icons); embed a class-shape dex plus a WebView page UI; pin one game build with a build-id + RVA signature profile; rewrite geometry at a vanilla draw callsite; drive vanilla container screens or a server-side open session; build a launcher-HUD settings UI; capture a session timeline or author cinematic camera paths; embed an ImGui editor; add extra slot cells, tabs or buttons to a vanilla container/inventory screen by composing its JSON-UI asset; or understand Bedrock PE internals such as tick, render, FOV, packet, attack, screen, weather, time, skin, and UI hooks. Not for Java/Spigot/Forge mods or for non-Bedrock ELF targets without adaptation."
 ---
 
 # Bedrock PE Native Modding (BedrockTools patterns)
@@ -284,6 +284,7 @@ behavior the user wants to change?* BedrockTools maps features to functions:
 | Biome-driven environment overhaul (fog, sky, precipitation, ambient particles, wind audio) | the frame's fog-setup and sky producers, the weather emitter + particle-spawn entry, the world render pass; audio is **not** an engine hook | compose the engine's values, draw your own geometry through its tessellator, suppress vanilla with a scoped marker, synthesise audio (see `references/weather-and-ambience-effects.md`) |
 | Screen open/close detection | `ContainerScreenControllerOpen/Dtor`, `ChatScreenOpen/Dtor` | inline hook + event |
 | Custom on-screen button / panel gated by game state | `MinecraftUIRenderContext` finish (slot 31) + container screen open/dtor | hook finish, draw with the context's own primitives (see `references/engine-ui-buttons-and-overlays.md`) |
+| Extra slot cells / tab / button **inside a vanilla container screen** | the screen's JSON-UI asset (`ui/inventory_screen*.json`) + the asset-read functions, plus the container's capacity words and the screen controller's navigation handler | compose the asset in an asset-read detour (call original first, exact path match, idempotent), widen native capacity, hook nav + register global bindings (see `references/json-ui-extra-slots-and-buttons.md`) |
 | Real Android widgets (text input, browser, a Java SDK, `Canvas` drawing) | **none — no engine address is involved** | embed a dex in the `.so`, load it with `InMemoryDexClassLoader`, attach `View`s to the Activity decor (see `references/embedding-dex-and-java-ui.md`) |
 | Your own **3D geometry in the world** (panels, labels, icons, quad-based models) | none — hook the frame's world-render entry and borrow its state | capture the context, borrow engine materials by name, drive the tessellator behind RAII guards, rasterize panels, engine-font text, cell-probe occlusion (see `references/in-world-3d-rendering.md`) |
 | A **Java object / JS bridge / real HTML UI** built without Java logic | none — no engine address is involved | class-shape dex + `RegisterNatives` + `InMemoryDexClassLoader`, embedded page over a `WebView`, page-initiated pull protocol (see `references/embedding-dex-and-java-ui.md` §11) |
@@ -567,6 +568,19 @@ subscribe through the runtime ABI with `RuntimeListener<Event>`.
   fail-open installation checklist. Read it before writing any custom control or panel. §5b/§5c
   also cover giving the button a **vanilla texture face** (`getTexture`/`drawImage`/`flushImages`,
   slots 33/9/11) and placing it clear of the container's close button.
+- `references/json-ui-extra-slots-and-buttons.md` — **adding extra slot cells, tabs and buttons to a
+  vanilla container screen by composing its JSON-UI asset** (no custom renderer): the JSON-UI vs
+  engine-UI decision, the asset-read hook that calls the original first and only substitutes on an
+  exact path match (so texture packs and other mods stack), ordered-JSON composition addressed by
+  name and idempotent via a marker, mounting a new tab into the existing navigation stack panel,
+  masking the vanilla `$toggle_state_binding_name`s so they stop fighting your tab, real
+  collection-backed slot rows with explicit `collection_index` past the vanilla range, geometry
+  (18-unit cells, `max_size + offset <= height`, grid height formula), the toggle/plain-button
+  anatomy and focus overrides, the nav-handler and binding-registration hooks that make taps mean
+  something, the full native capacity patch set with the signed-byte `Slot` ≤ 127 bound, and host
+  verification (real vanilla fixtures + another mod's fixtures, idempotency and structural asserts)
+  plus a symptom → cause table. Read it before any "add another row / tab / button to the chest or
+  inventory screen" task.
 - `references/container-item-moves-and-sorting.md` — **acting on** container contents: the measured
   semantics of the controller's select (slot 58) and `moveSelectedTo` (slot 56) verbs (one item per
   call, verified from on-device step logs), why slot 71 and the container size accessor are
@@ -684,10 +698,35 @@ subscribe through the runtime ABI with `RuntimeListener<Event>`.
   budget. Ends with a performance checklist and a symptom → cause table. Read it before adding
   any in-world geometry, label, icon or panel.
 
+- `references/projective-remote-world-rendering.md` — **compose live terrain from a separate
+  region into a bounded aperture without moving the observer or rendering a second scene**:
+  the capability model and scope exclusions, reuse-the-engine creative route, bounded aperture
+  discovery and anchor selection, non-persistent remote loading and release, compiling
+  engine-generated section meshes into immutable snapshots, local light propagation for
+  simulation-only chunks, five-plane clipping, projective depth compression, physical-surface
+  matching, draw order and single-pass fade, engine-material submission, adaptive budgets,
+  optional timing rules, crash-stage quarantine, and the host-to-device verification ladder.
+  Read it before implementing projective aperture composition, remote-region views, or any
+  feature that must make another loaded world appear inside the current frame without a
+  stencil pass or a second scene render.
+
+- `references/host-side-verification-harnesses.md` — **prove native-mod behaviour on the host
+  when the device is unavailable or too slow to iterate**: matching each risk to the cheapest
+  truthful harness; an executable fake engine placed at production offsets with independent
+  expected constants, stateful fake services, call-order contracts, rejection-path checks and
+  sanitizer-aware pacing; a software GPU model consuming real draw lists and compared with an
+  independent ray-traced oracle using procedural fixtures, tolerance metrics, hard geometric
+  invariants, exhaustive viewpoint sweeps and numerical flicker modelling; and an
+  instruction-level ARM64 emulator that loads real engine routines, patches relocations, stubs
+  imports, controls registers and hidden result pointers, and asserts raw layouts and real
+  consumer behaviour. Read it before trusting a compile, designing a host test, or reporting
+  what remains device-only.
 - `references/build-locked-abi-profiles.md` — **one mod, one game build**: the build-id gate, the
-  `{name, address, pattern}` table generated with PC-relative immediates masked and a single-hit
-  assertion, the independent verifier that proves identity through relocations and typeinfo,
-  all-or-nothing installation, vtable identity checks, multi-build profiles, and the pitfalls of
+  `{name, address, pattern}` table generated with PC-relative immediates masked, the distinction
+  between unique search signatures and pinned confirmation patterns, one typed declaration ledger
+  that drives callable, virtual-slot, object-type and call-edge proofs, independent verification
+  through relocations and constructors, all-or-nothing installation with a narrow entry-hook
+  coexistence exception, vtable identity checks, multi-build profiles, and the pitfalls of
   hand-edited tables. Read it before hooking or calling anything inside the game image.
 - `references/in-place-render-interception.md` — **change the geometry the engine already draws**:
   callsite-keyed interception by return address, emit-first/swallow-siblings, swapping one
