@@ -249,6 +249,80 @@ stale override looks exactly like a broken feature.
 
 ---
 
+## 6b. Persistent crash sentinel: turn a boot crash loop into a paused module
+
+`projective-remote-world-rendering.md` §11 introduced per-stage first-entry quarantine
+(write a marker on first work, remove after enough successful passes, clear and skip the
+stage for one launch after a crash). When the risky work happens **before feature stages
+exist** — inside hook installation itself, or in the first seconds a new rendering pass
+executes on the real GPU — use a **persistent** two-stage sentinel with explicit manual
+re-arm instead of an automatic one-launch clear:
+
+### Where the marker is written and removed
+
+1. Keep one guard file in the mod's data directory, written atomically from your worker
+   thread (`.part` file + flush + rename; see `native-mod-code-patterns.md` §8). Its
+   **non-emptiness** is the flag, and its **text content names the exact phase** so both
+   the status report and the menu can show what was running when the process died.
+2. **Stage 1 — hook installation**: before calling your installer that patches memory or
+   hooks addresses, write `"installing hooks"` (or the current sub-step) to the guard file.
+   When the installer returns (success or clean refusal), remove the guard file.
+3. **Stage 2 — first live rendering / execution**: on your worker thread, the first time
+   you observe that the feature is actively producing work (e.g. surfaces discovered and
+   renderer reporting passes), write `"running the first passes"` to the guard file.
+   Start a timer; after a survival window (around 4 seconds of uninterrupted live running)
+   remove the file and mark the session `proven` for the rest of that process run. Do not
+   write it again in that session once `proven` is true.
+
+### What to do on the next launch when the file is still there
+
+- If the process died before stage 1 cleanup, it crashed *installing hooks*. If it died
+  during stage 2, it crashed *executing the feature on real hardware*. In both cases, on
+  `load()` read the guard file into `pausedBy` (non-empty string).
+- While `pausedBy` is non-empty: **skip hook installation completely** (do not merely
+  disable drawing after hooks are installed — a crash inside `install` would still run),
+  keep every feature flag inactive, and show a clear `Paused` status with the contents of
+  `pausedBy` ("last start ended while: …") in the mod menu and status file.
+- **Re-arm only on explicit user action**: when the user toggles the module off and then
+  back on (or toggles it on while `pausedBy` is non-empty), clear `pausedBy`, delete the
+  guard file from disk, and run the normal install/start path once. Persist the clear so
+  stale guard files do not linger.
+- Contrast with the one-launch quarantine in `projective-remote-world-rendering.md` §11:
+  automatic re-enable on the very next launch is fine for a stage *inside* a feature whose
+  hooks are harmless; it is wrong for an install-time crash, because that turns into a
+  crash every other launch forever.
+
+### Two lifecycle bugs that break this pattern
+
+1. **Latching `installed = true` before installation succeeds.** If `enable()` sets a
+   permanent `mInstalled` boolean *before* calling `install()`, and `install()` cleanly
+   refuses (game library not mapped yet, or build-id gate rejected), later user toggles will
+   never retry and the mod is dead until process restart. Separate two flags:
+   `installSucceeded` (latched true only on real success, never unhooked under live threads)
+   and an explicit user-visible failure state that a subsequent off→on toggle is allowed to
+   retry (re-running `install()` is idempotent or guarded so a partial attempt already
+   rolled back). Never set "done" on an attempt that failed for a retryable reason.
+2. **Installing hooks when the user had switched the module off.** Persist the module's own
+   master switch into the config file (and load it in `load()`, then set menu
+   `defaultEnabled` from it). In `enable()`/`start()`, if the persisted master switch is
+   off, skip hook installation entirely rather than installing everything active and only
+   gating `draw`. On first toggle-on by the user, install once and activate. That also
+   makes the pause recovery path deterministic: a module that crashed during hooks and is
+   kept off by the user never touches game memory on subsequent launches.
+
+### Clean disable without unhooking live detours
+
+For graphics and hot render-pipeline hooks, prefer **install once per process, gate on
+atomic flags forever** over unhooking in `disable()`/`unload()`:
+- `disable()` clears published cross-thread pointers (`store(nullptr, release)`), clears
+  visibility lists under their mutex, and stores `active = false` (release) so every detour
+  and GL hook checks one atomic and calls the original immediately.
+- Worker threads are still stopped, notified with a condition variable, and **joined** in
+  `unload()` after un-registering menu callbacks, so no worker touches mod state after
+  teardown. Menu modules are unregistered once.
+
+---
+
 ## 7. Design rule: a preset must not lock a user-facing toggle
 
 A feature that pins a game setting to a fixed value will look like the game's

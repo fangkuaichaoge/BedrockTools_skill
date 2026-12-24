@@ -41,6 +41,51 @@ valid builds or waves through unknown ones.
 6. Emit the table and an evidence file (window, masked bytes, hit counts) from the generator. A
    hand-edited table is already stale.
 
+### Precise instruction mask rules and fast uniqueness check
+
+For pinned function-head patterns starting at byte 0 of the function (arm64, 4-byte aligned
+instructions), mask immediates that move without touching register allocation or opcode bytes:
+
+- **ADR / ADRP** (`instr & 0x1f000000 == 0x10000000`): wildcard all 4 bytes, and **add `Rd` to a
+  live `pageRegs` set**.
+- **B / BL** (`instr & 0x7c000000 == 0x14000000`): wildcard all 4 bytes. On `BL`
+  (`instr & 0xfc000000 == 0x94000000`) also clear all caller-saved registers `0..18` from
+  `pageRegs`, because calls clobber them.
+- **B.cond / CBZ / CBNZ** (`instr & 0xff000010 == 0x54000000` or `instr & 0x7e000000 == 0x34000000`)
+  and **TBZ / TBNZ** (`instr & 0x7e000000 == 0x36000000`): wildcard only bytes 0, 1 and 2, keep
+  byte 3 (which holds opcode and condition bit-field bits) fixed.
+- **Page-offset consumers of a live ADRP register**: when `Rn` (`(instr >> 5) & 31`) is in
+  `pageRegs` and the instruction is an `ADD (immediate)` (`instr & 0x7f800000 == 0x11000000`)
+  or an unsigned-immediate `LDR`/`STR` family load/store (`instr & 0x3b000000 == 0x39000000`),
+  wildcard bytes 1 and 2 (the page-offset immediate bits and adjacent register/size bits
+  inside those two bytes — acceptable slack on a pinned confirmation pattern whose address
+  is already fixed by build id) while keeping byte 0 (destination register and low opcode
+  bits) and byte 3 (size/top opcode bits) fixed. After processing the
+  instruction, if `Rd` is in `pageRegs` and this instruction overwrites its destination
+  register (`instr & 0x0a000000 != 0x08000000` — excluding load/store forms that use a register
+  as base rather than general data destination), remove `Rd` from `pageRegs` so a later
+  unrelated use of that register number is not wrongly wildcarded.
+- **Growing windows until unique**: start at 48 bytes and grow in 16-byte steps up to ~512 bytes
+  until the pattern hits exactly one instruction-aligned location across all executable
+  `PT_LOAD` segments (`p_type == 1`, `p_flags & PF_X == 1`, matching virtual address ranges
+  from program headers rather than assuming file offset == vaddr without checking segment
+  `p_vaddr` vs `p_offset` congruence). Strip trailing all-wildcard instruction groups before
+  emitting text so patterns don't end on a trailing `? ? ? ?` token.
+- **Vectorized search**: scan instruction-aligned offsets only — view each executable segment's
+  bytes (aligned up so segment start is congruent to 0 mod 4) as a little-endian `uint32` numpy
+  array; for each 4-byte group in the pattern compute its 32-bit mask and expected value, and
+  filter the candidate index array (`hit = hit[(words[hit + wordIdx] & mask) == want]`) skipping
+  all-wildcard words. That tests millions of offsets in milliseconds without a Python byte loop.
+- **Runtime check against a mapped image**: use `dl_iterate_phdr` to find the library's `dlpi_addr`
+  and build `Range{begin, end, writable, executable}` records from `PT_LOAD` headers (`end =
+  dlpi_addr + p_vaddr + p_memsz`), and read `NT_GNU_BUILD_ID` (`type == 3`, `namesz == 4`, owner
+  `"GNU"` with 4-byte-aligned note fields) from in-memory `PT_NOTE` segments — never from the APK
+  file on disk. At confirmation time verify `ranges` contains `[addr, addr + patternBytes)` with
+  `executable == true` and that `addr + n` cannot wrap (`addr + n >= addr`), then compare pattern
+  bytes skipping the first `K` bytes (e.g. `K = 20`) so another mod's prologue inline hook is
+  tolerated (§Runtime discipline). For expected vtable address points, verify the vtable's first
+  slot pointer also lies inside an executable range of the same image before trusting it.
+
 ### Confirmation patterns are not search signatures
 
 Keep the two jobs separate:

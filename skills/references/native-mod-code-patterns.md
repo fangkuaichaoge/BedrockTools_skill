@@ -156,6 +156,113 @@ if (!std::isfinite(v.x) || std::abs(v.x) > kWorldLimit) return;
   gate behaviour on your own flag instead.
 - Shutdown order: stop and join workers **before** removing hooks; flush final state.
 - Snapshot shared state under the lock, release, then call host/engine APIs — never the reverse.
+- **JNI polling worker on a native thread**: obtain `JavaVM*` from the host lifecycle argument
+  (never from a random thread-local JNIEnv lookup). Inside the worker call
+  `AttachCurrentThreadAsDaemon(&env, &args)` once and `DetachCurrentThread()` once at exit;
+  loop until an atomic `stop` flag is set (sleep ~50–100 ms between iterations, never hold a
+  mutex across JNI calls or sleeps). Guard every JNI lookup with `ExceptionCheck()` →
+  `ExceptionClear()` (plus `DeleteLocalRef` on local refs you don't promote via
+  `NewGlobalRef`); cap class/method resolution retries (e.g. 16 attempts total) so a missing
+  optional host class cannot spam the log or retry forever. Cache the `jclass` global ref and
+  `jmethodID`/`jfieldID`s once, store polled booleans into `std::atomic<bool>` flags read by
+  render/game hooks, and in `disable()`/`unload()` set `stop = true` then `join()` the thread
+  **before** releasing global JNI refs from an attached thread. Use it to detect the host's
+  own HUD editor / mod menu open flags so custom touch controls and HUDs pause or yield to
+  the host instead of drawing on top and swallowing taps meant for the editor.
+
+### 7b. Input safety: paired swallowing, edge+level capture and epoch-scoped action queues
+
+Input hooks run on input/UI callback threads while gun/game logic runs on game or render
+threads. Three tiny pure-C++ components prevent most stuck-button and ghost-click bugs.
+
+1. **Paired press/release swallowing latch.** Never decide whether to swallow an *up/release*
+   event independently from whether its *down/press* was swallowed:
+   ```cpp
+   struct SwallowDecision { bool cancel; bool pressSwallowed; };
+   // Caller stores pressSwallowed per button between events and feeds it back in:
+   inline SwallowDecision swallowDecision(bool down, bool swallowPress, bool pressWasSwallowed) {
+       if (down) return {swallowPress, swallowPress};
+       return {pressWasSwallowed, false};
+   }
+   ```
+   If the player pressed with empty hand (press went to vanilla) and switched to your custom
+   mode before releasing, swallowing the release leaves vanilla believing the button is still
+   held — causing endless attack/use repetition. Keep the decision pure and unit-test all
+   `(down, swallowPress, pressWasSwallowed)` combinations.
+2. **Edge + level state cell (`HeldInput`).** Input callbacks only write; game loop consumes:
+   - `set(down)`: under a small mutex, if `down && !state.down` increment a rising-edge tap
+     counter `taps = min(4u, taps + 1)`; set `state.down = down`.
+   - `take()`: under lock copy `{down, taps}` out and reset `taps = 0` (keep `down`), return.
+   - `reset()`: clear `{down=false, taps=0}` (call on screen open/close, focus loss, domain
+     change and disable).
+   A single-frame polling loop thus never misses rapid taps between frames (`taps`) and still
+   knows whether the button is held for continuous fire (`down`).
+3. **Epoch- and domain-scoped action queue (`InputDispatch`).** For discrete actions coming
+   from HUD panels or custom overlay screens and executed on the game/render thread:
+   - Each entry holds `{ fn, domain, epoch, key, timestamp }`. Define a small domain enum
+     (e.g. `Gameplay`, `PanelA`, `PanelB`, `Weapon`, `System`).
+   - **Generation (`epoch`) counter**: on screen/mode switch or cancel call `invalidate()`,
+     increment `epoch_` and drop every queued non-`System` action. `push` accepts an optional
+     `expectedEpoch`: if non-zero and not equal to current `epoch_`, drop immediately as
+     stale and return success (caller treats already-obsolete clicks as handled, not as
+     queue overflow). Result: a click queued on a panel that the player closed two frames
+     ago never executes after closing.
+   - **Domain matching on pop (`pop(currentDomain, allowed)`):** pop from front in a loop,
+     discarding stale entries as you go: `System` actions always pass regardless of epoch,
+     TTL or `allowed`; other domains require `epoch == epoch_ && allowed && fits` where
+     `fits` is exact `domain == currentDomain` or a shared domain like `Weapon` allowed in
+     both gameplay and equipment-panel states.
+   - **Per-domain TTL**: gameplay actions expire after ~350 ms, panel/UI actions after
+     ~1000 ms, `System` actions after ~10 s (compare against `steady_clock::now()` at pop
+     time — never execute a delayed fire/attack click 2 seconds late).
+   - **Coalescing (`replace` flag + `key`)**: for continuous/repeated adjustments (sliders,
+     steppers, rapid tab clicks), if `replace` is true and the queue tail has the same
+     `epoch_`, `domain` and `key`, replace `tail.fn` and `tail.timestamp` in place and count
+     it as `coalesced` instead of growing the queue.
+   - **Bounded capacity + failure signal**: fixed capacity (e.g. 32). When full on a
+     non-replace push, increment `dropped` and return `false`. Have the caller respond to
+     `push` returning `false` by setting an atomic `resetInputRequested` flag that the game
+     loop services by resetting all `HeldInput` cells and cancelling input state — overflow
+     degrades to *all buttons released* (fail-safe) rather than stuck buttons held down.
+   - Maintain a small stats struct (`depth`, `peak`, `dropped`, `stale`, `coalesced`)
+     retrievable under lock for diagnostics.
+
+### 7c. Calling UI context virtual methods safely and replacing 2D GUI slot icons
+
+When hooking the engine's GUI item renderer to draw your own 2D slot icon (custom item art
+extracted from a pack):
+
+- **Cross-check multiple vtable slots before using the context.** Cache the active UI
+  render context pointer on the thread (`thread_local void* activeUiCtx`) inside your outer
+  UI render hook. Before calling `drawImage`/`flushImages`/`getTexture` slots, verify that
+  the context pointer is readable, its vtable is readable, **and** the addresses at three
+  expected slots (e.g. slots 9, 11 and 33 in one known layout, confirmed by signature/disassembly
+  on your pinned build) all equal your resolved anchor function addresses. Checking three
+  slots proves this object really is that render context class, not another renderer sharing
+  one slot index.
+- **Only swallow the original draw once your replacement texture handle is ready.** Resolve
+  your custom texture through the context's own texture-getter slot (pass a constructed
+  engine resource-location object by value/reference matching the real ABI signature).
+  Then check that the returned texture wrapper actually holds a non-null underlying client
+  texture handle. **If it is null (texture not loaded yet) or the path lookup failed, fall
+  through and call the original item-renderer function** so vanilla draws the standard item
+  icon. Only when your texture is valid do you enqueue your draw and return early from the
+  original without drawing it (also return early on foil/glint if you don't want vanilla
+  enchantment glint drawn over your icon, or replicate foil intentionally). Never leave an
+  item slot blank while a texture loads.
+- **Batch by alpha and flush between groups**: iterate the queued icon list, draw icons
+  consecutively with `drawImage` using full texture UV `(0,0)`–`(1,1)` and item position/size
+  (`baseSize * scale`), track the running alpha; when the next icon's alpha differs from
+  the running alpha by more than a small epsilon (~`0.02`), call `flushImages` once and
+  start a new alpha batch; call `flushImages` once after the loop. Clamp alpha to `[0, 1]`
+  and reject non-finite `x`/`y`/`scale` or absurd scale values (`scale <= 0.05` or `> 32`)
+  before queuing.
+- **Nested renders and frame scoping**: use a `thread_local` `renderDepth` counter and
+  record `batchStart = queued.size()` on entry to the outer UI pass. When a nested icon
+  renderer returns inside an outer draw, flush only icons `[batchStart, end)` (or let the
+  outer frame's flush handle them in queue order — just pick one convention and don't flush
+  twice or clear another layer's queued icons). At outermost exit resize the queue back to
+  0. Cap icons per frame (e.g. 128) so corrupted UI loops cannot grow the vector unbounded.
 
 ## 8. One settings table
 
@@ -200,6 +307,20 @@ constexpr SettingDef kSettings[] = { /* one row per setting */ };
 - Export discipline: `-fvisibility=hidden` plus a version script that keeps exactly the host entry
   point global; link with `--no-undefined`, and use `-z nodelete` when a game thread may still be
   inside a detour at unload.
+- **Floating-point `std::from_chars` on NDK libc++**: some NDK libc++ versions do not ship
+  `from_chars(const char*, const char*, float/double, chars_format)`, which breaks
+  `nlohmann::json` compilation. Supply a tiny compatibility header force-included with
+  `-include <header.hpp>` on every translation unit (`target_compile_options` with
+  `SHELL:-include ...` or xmake `add_cxxflags("-include", path, {force=true})`) guarded by
+  `#if defined(__ANDROID__) && defined(_LIBCPP_VERSION)` that adds `std::from_chars` overloads
+  for `double` and `float` inside `namespace std { inline namespace __ndk1 { ... } }` (note
+  NDK libc++ puts symbols in inline namespace `__ndk1` — omitting `inline namespace __ndk1`
+  declares `std::from_chars` in `namespace std` where nlohmann/json's lookup does not find
+  it). Implement with `newlocale(LC_ALL_MASK, "C", 0)` cached in a function-local static
+  `locale_t` and `strtod_l` into a stack buffer (up to 128 bytes, heap fallback for longer
+  slices, always NUL-terminated). Reject leading whitespace and `+` like real `from_chars`,
+  return `errc::invalid_argument` when `end == begin` and `errc::result_out_of_range` on
+  `errno == ERANGE`, and for `float` parse via `double` then `static_cast<float>`.
 - Hot path: no allocation, no file IO, no locks held across engine calls; reserve vectors once and
   reuse them.
 

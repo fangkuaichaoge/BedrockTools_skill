@@ -18,6 +18,7 @@ look".
 | "same geometry, different uniforms / state" (tint, outline, shell, glow, depth tricks) | the **graphics API boundary** |
 | "different geometry" (ribbon trails, custom meshes, particles) | the engine's own mesh/render objects - requires engine-level hooking |
 | "different pixels" (bloom, blur, edge detect) | the engine's render targets - usually unreachable, needs engine-level hooking |
+| "the whole world pass again from a different camera into a texture" (planar mirror, reflected aperture, portal view with nested bounces) | record world-pass draws and uniforms at the graphics API boundary, replay under rewritten matrices, composite projectively - see `draw-call-replay-reflections.md` |
 
 Hooking the graphics API (the loader stubs the game links *and* the runtime
 resolution paths) buys two large wins: **no signatures** (so it survives game
@@ -69,6 +70,62 @@ points.
 Then *prove* it: log the first actual arrival at each hooked entry point.
 "Hook installed" is not evidence that the game ever calls you - the whole
 category of "the mod does nothing" bugs lives in that gap.
+
+### 2b. Frame presentation and graphics dispatch through middleware caches
+
+Two places defeat naive symbol hooks even when every route above looks covered:
+
+* **Frame pacing libraries bypass your buffer-swap hook.** When frame pacing is enabled,
+  a platform frame-pacing library holds its *own private pointer* to the window-system
+  swap function and calls through it; your detour on the imported swap symbol never runs.
+  Instead of chasing private pointers, find the **renderer middleware's own internal
+  frame-present routine** — the common function both direct window-system swap and
+  frame-paced presentation start from — and hook that. Filter to the main window (its
+  window/surface argument is null/zero; offscreen targets pass a non-null one) and check
+  that a current GL context exists before running frame logic. Then call the original
+  present routine with its arguments untouched. Test both branches (pacing flag on and
+  off) on a host emulator before shipping.
+* **Renderer middleware caches GL entry points in writable globals.** A middleware that
+  resolves GLES functions into its own static/global function-pointer variables in
+  `.bss`/`.data` calls those variables directly; replacing only the game's GOT/PLT import
+  slots (or the procedure-address lookup alone) misses extended functions it loaded once at startup.
+  Cover all three kinds of slots together:
+  1. *Import slots* — walk the image's `PT_DYNAMIC` `DT_JMPREL`/`DT_PLTRELSZ` relocation
+     entries by symbol name to get the exact `r_offset` slot address (handle relative
+     `DT_*` pointers on Android by adding `base` when a pointer value is below `base`).
+  2. *Cached middleware pointers* — offline, read the middleware's GL import/init routine
+     to recover the image-relative RVAs of its global function-pointer variables. At
+     runtime, replace a cached slot **only after verifying** its current non-null value
+     equals what the real get-proc-address or `dlsym` returns for that function name
+     (a non-null mismatched slot fails the gate rather than being blindly overwritten).
+     Null slots stay for your query hook to fill on first lazy lookup.
+  3. *The procedure-address lookup import* (the GOT slot for the platform's GL
+     get-proc-address function) — replace it so every later procedure-name lookup by the
+     engine returns your detour for hooked names.
+
+Rules that keep pointer-slot takeover safe and cooperative:
+
+- Normalize extension/core aliases (`OES`/`EXT`/`KHR` suffixes) to one canonical name in
+  the lookup table so an entry point fetched under either spelling reaches the same detour.
+- **Look up and verify every slot before writing any of them.** Commit only when all
+  required slots are accounted for (at most an explicitly optional entry point may be
+  absent). Store `original` from each slot's old pointer, write with atomic release
+  stores, and roll back every written slot to its old value if any write fails.
+- Pages holding relocated pointers may be read-only (RELRO): `mprotect` the page RW to
+  write. Decide explicitly whether to restore its old protection or leave it writable
+  for other mods on the same page, and document the choice (leaving RW relaxes page
+  protection; restoring RO can fault a concurrent writer on the same page).
+- Issue your **own** GL calls through a private function table resolved independently
+  with `dlsym` and the unhooked get-proc-address. Calling through the game's pointers
+  from inside your replay calls your own detour and recurses.
+- Leave the hooks installed for the life of the process and gate them on an atomic
+  active/following flag plus a thread check (`__builtin_thread_pointer()` equals the
+  thread id captured at frame present). Disabling the feature then costs one relaxed
+  atomic read and forwards directly to the driver, with no unhook-under-live-thread risk.
+- Restrict pointer-table entry-point replacement to the graphics calls your effect
+  actually needs, and count variants you do not replay (e.g. indirect/multi-draw calls
+  observed but not re-issued) so their presence shows up in diagnostics rather than
+  silently dropping geometry.
 
 ## 3. Treat shader source as the extension point, defensively
 
@@ -236,7 +293,9 @@ costs more than an explicit uncertainty.
   with the material verified before every draw.
 * Change any engine-produced colour or distance by composing with it, never by
   overwriting it; skip when your modifier is neutral.
-* Wrap every resolution path; log the first real hit of each entry point.
+* Wrap every resolution path (including middleware-cached `.bss` pointers); log the first real hit of each entry point.
+* Buffer-swap hook silent while frames render? Frame pacing is bypassing it - hook the middleware's common frame-present routine (§2b).
+* Need the same world pass from a second camera? Record and replay draws (§1, `draw-call-replay-reflections.md`), don't re-mesh.
 * Match identifiers by normalised family; never by literal string.
 * Make every gate explain its "no", with the values it compared.
 * Save/restore all state you touch.

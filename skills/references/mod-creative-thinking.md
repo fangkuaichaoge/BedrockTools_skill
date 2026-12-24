@@ -68,6 +68,64 @@ Four shipped idea-shapes worth keeping in the toolbox:
 4. **Add atmosphere from world state** — turn a value the game already tracks into sound, light or
    text.
 
+### 4b. Borrow a vanilla carrier before inventing a custom block
+
+A custom block pulls in registration, block entities, recipes, placement rules, persistence
+and — the moment another player or a server is involved — synchronization and authority
+problems. Before designing any of that, look for a **vanilla object pair that already carries
+the state your feature needs**:
+
+- An ordinary item frame in a wall/floor/ceiling already stores **one item stack**, has a
+  six-direction `facing` state, comes in normal and light-emitting variants, renders its
+  item, and has tested place/break/take-out lifecycle code. Pairing it with a distinctive
+  vanilla item (for example a glass pane of any colour, where colour supplies a free tint
+  parameter and frame variant supplies brightness) gives you:
+  - **zero network traffic and zero server code** — servers see an ordinary frame holding an
+    item, and clients without the mod see an ordinary frame with an item in it;
+  - **instant, bug-free teardown** — removing the item or breaking the block is handled by
+    vanilla, so your scanner simply stops finding it next pass;
+  - **natural placement, orientation and support** — the wall/floor/ceiling attachment and
+    facing direction come from the block state rather than your own placement solver;
+  - **clean coexistence with vanilla visuals** — you can hide the original item only while
+    your replacement render is demonstrably drawing (see `draw-call-replay-reflections.md`).
+
+The general question to ask: *which existing vanilla block-entity / item / state combination
+already stores, places, breaks and renders 80% of what my feature wants?* Use the item's
+**name string** (or registry identity checked for the default namespace, rejecting unknown
+modded namespaces unless deliberately supported) as the trigger, and keep a pure-name
+mapping table for colours/variants so it is unit-testable without the game.
+
+### 4c. Porting from a working reference: map roles and write exclusions first
+
+When a feature already exists in another environment or mod version, port the **role map**,
+not the source code:
+
+1. Write down one row per responsibility of the reference implementation (discovery,
+   surface grouping, camera/visibility setup, offscreen target/render pass, compositing,
+   settings, optional engine quirks like culling mixins) and fill in three columns:
+   *vanilla carrier or engine hook / subsystem in this game*, *pure core module*, and
+   *unsupported or approximated*. If a column is empty for a row you need, redesign before
+   looking up a single address (see §5).
+2. **Define the unsupported modes up front.** A pipeline mode that does fundamentally
+   different rendering (for example deferred multi-target lighting or ray tracing when your
+   design assumes a single forward colour pass) should be **explicitly detected and
+   declined**, leaving the game completely untouched, with the reason shown on a status
+   page. Silent garbage or a black picture is never an acceptable fallback.
+3. **State fidelity approximations as limits, not bugs to hide.** List what will still
+   differ from a physical simulation (billboards facing the main camera, in-shader fog
+   distances computed from the real eye, translucency depth ordering, content outside
+   client simulation) and tell the user in the README.
+
+### 4d. Push scope budgets onto the producer's own pipeline
+
+For graphics-heavy features, you rarely win by writing a second renderer. Ask where the
+engine already produces draw calls and reuse its draw stream directly (record and replay at
+the graphics boundary; see `draw-call-replay-reflections.md`) rather than re-building meshes,
+materials, lighting or animation on the CPU. Keep your own budget in terms of **passes,
+resolution scale, recursion depth and update interval**, and schedule degradation in that
+order (cheapest visual loss first: resolution → pass count → recursion depth, with temporal
+hysteresis so quality never oscillates frame to frame).
+
 ## 5. Feasibility is a design question, not an engineering one
 
 Name the subsystem the feature belongs to, then prove the path exists: **data** (can I read it),
@@ -156,7 +214,7 @@ Write the player-facing text before the code that implements it; it forces the d
 1. One-sentence idea with a verb and a removed annoyance.
 2. A ten-second demo reachable in a fresh world.
 3. The lowest route rung that delivers it, justified.
-4. Reuse beats build; no worse clone of an engine feature.
+4. Reuse beats build; no worse clone of an engine feature; vanilla carrier considered before a custom block.
 5. The engine path proven for data, action, render and persistence.
 6. Coexistence and fail-open decided before code.
 7. Scope, build policy and server involvement written down.

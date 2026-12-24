@@ -44,7 +44,7 @@ bedrock-pe-modding/
 │   └── workflows/ci.yml             # syntax + frontmatter + CLI smoke test
 └── skills/                          # the installable skill directory
     ├── SKILL.md                     # entry point: architecture, API table, workflow
-    ├── references/                  # 45 deep-dive notes, loaded on demand
+    ├── references/                  # 51 deep-dive notes, loaded on demand
     ├── scripts/                     # 25 offline tools
     └── assets/
         └── hud-button-templates/    # 14 PNG button templates (normal + pressed)
@@ -59,7 +59,7 @@ Two layers, deliberately separate:
   to that directory (`references/…`, `scripts/…`), so the folder works wherever
   it is installed — the copy just has to keep the name your agent expects.
 
-### `skills/references/` — 45 notes
+### `skills/references/` — 51 notes
 
 | File | Answers |
 |---|---|
@@ -97,6 +97,12 @@ Two layers, deliberately separate:
 | `session-timeline-capture.md` | "How do I capture a session timeline and reconstruct it deterministically?" |
 | `cinematic-camera-paths.md` | "How do I build a camera track with keyframes and interpolation?" |
 | `imgui-native-overlay.md` | "How do I put a complex editor UI (timeline, panels) inside the game?" |
+| `projective-remote-world-rendering.md` | "How do I show a bounded view of a remote region without a second scene render?" |
+| `host-side-verification-harnesses.md` | "How do I prove mod behaviour on the host — fake engine, real GL middleware, ray-traced oracle, or full-mod emulation?" |
+| `field-notes-overlay-mod.md` | "How do I build a look-at info overlay and survive coexistence with another hooking mod?" |
+| `porting-to-a-build-without-rtti.md` | "How do I port to a build whose RTTI typeinfo pointers were zeroed out?" |
+| `draw-call-replay-reflections.md` | "How do I build planar mirrors by recording and replaying the engine's own draw calls from a reflected camera?" |
+| `native-addon-bridge.md` | "How do I connect and control a Script API behavior pack from a native mod (and keep it working without native)?" |
 
 ### `skills/scripts/` — 25 tools
 

@@ -301,6 +301,8 @@ behavior the user wants to change?* BedrockTools maps features to functions:
 | One mod with **many small features** (independent toggles, shared HUD service) | the UI context's finish/text slots as one shared service | module base class + registry, derived enable state, one UI render-pass subscription, identity-bound delayed actions, named slot/offset headers (see `references/module-framework-and-shared-services.md`) |
 | Integrate with the **host's overlay/menu surface** | the host's own Java classes via JNI | cached host API handles, checked JNI + environment RAII, embedded Runnable task dex posted to the UI thread, atomic task queue, host UI-mode checks (see `references/launcher-java-overlay-bridge.md`) |
 | **Capture a session timeline** and reconstruct it deterministically (seek, frame export) | the packet path, chunk delivery and the tick | ordered action stream + context snapshot, reserved synthetic identity, per-kind field filtering, private reconstruction world, phase-machine replay, deterministic frame clock (see `references/session-timeline-capture.md`) |
+| **A planar mirror / live reflection on a world surface** (frames joined into mirrors, mirror-in-mirror, first-person body in reflection) | per-frame camera collection + block-entity visibility (discovery), sphere/box frustum tests (visibility widening), entity stage/batch/render (first-person body), middleware common frame-present routine + graphics-API pointer slots | record world-pass GL draws and uniform deltas (zero GPU-buffer copies), replay under reflected + oblique matrices into cropped offscreen targets, early and final projective composite; vanilla carrier pairing with glass panes so servers see ordinary blocks (see `references/draw-call-replay-reflections.md`) |
+| **Native mod driving a Script API behavior pack** (two-way commands/signals, native UI takeover with pure-script fallback, shared pack data) | engine packet factory + packet sender + script-event command execution (inline hook), or pure custom-command/`scriptevent` transport | send command-request packets to trigger cheat-free custom commands (`permissionLevel` open, `cheatsRequired` false); intercept namespaced `/scriptevent` tokens with safe string reads and always call original; session-nonce four-step handshake; Script API form fallback with `UserBusy` retry; invisible-Unicode title codes driving JSON-UI visibility bindings on non-native clients; build-time variant pruning (see `references/native-addon-bridge.md`) |
 | **Cinematic camera paths** / a camera editor | the frame's camera objects (renderer / component / level) | keyframes with per-segment interpolation, shortest-arc sampling, narrowest application point, FOV observe/restore, pure-tick sampling for export (see `references/cinematic-camera-paths.md`) |
 | A **complex in-game editor** (timeline, panels, tables) | none — your own GL pass over the composed frame | vendored ImGui + one GL backend, embedded font/assets, explicit input capture vs pass-through, throttled frame loop (see `references/imgui-native-overlay.md`) |
 
@@ -471,15 +473,22 @@ subscribe through the runtime ABI with `RuntimeListener<Event>`.
   safety**: why the preloader enables mods before the game library is mapped,
   why hooking `dlopen` to wait for it crashes the launcher, the poll-then-settle
   attach sequence that works, explicit hook-engine init, how to diagnose "the
-  launcher dies and asks me to re-import", stale-config repair, and the rule
-  that a preset must not pin a player-facing toggle. Read it before writing
-  `load()`/`enable()`, and whenever the host process dies at startup.
+  launcher dies and asks me to re-import", stale-config repair, a persistent
+  two-stage crash sentinel that pauses the module across launches until a manual
+  toggle re-arms it, avoiding a premature "install attempted" latch so clean
+  refusals can retry, honouring the persisted master switch before installing
+  hooks, and the rule that a preset must not pin a player-facing toggle. Read it
+  before writing `load()`/`enable()`, and whenever the host process dies at startup.
 - `references/mod-menu-registration.md` — the **Mod Menu registration contract** read out
   of the preloader source: `mod_id` must equal the mod folder name or be empty, the owner id
   only exists while the preloader is calling `load()`/`enable()` synchronously, duplicate ids
   are rejected, and every failure is silent. Includes the recipe that works (register from
-  `load()`, declare the id explicitly only when registering before the lifecycle) and the
-  checklist for "the module does not appear".
+  `load()`, declare the id explicitly only when registering before the lifecycle), the
+  checklist for "the module does not appear", and schema-runtime behaviour: why non-slider
+  changes must republish the schema from live settings, why sliders debounce (~900 ms) schema
+  republish and disk save to avoid dropping touch capture, why read-only status rows must use
+  the info node type rather than a text-input node (which crashes some launcher builds), and
+  conditional visibility, locale-free number parsing and JNI-free locale detection.
 - `references/container-and-slot-reversing.md` — how to enumerate **container contents**:
   recovering a block actor's vtables, finding `getContainerSize` by scanning for a constant
   return, finding `getItem` by its array arithmetic, why the direct accessor must be used
@@ -611,7 +620,11 @@ subscribe through the runtime ABI with `RuntimeListener<Event>`.
   widgets, a Java SDK, or `Canvas` drawing.
 - `references/render-pipeline-hooks.md` — distilled experience for **visual
   effects on a closed-source renderer**: choosing the hook layer, wrapping
-  every API resolution path, defensive shader-source injection, self-reporting
+  every API resolution path (including middleware-cached `.bss` function
+  pointers, GOT relocation slots and procedure-address lookups, with extension
+  alias normalization and atomic rollback), why frame-pacing libraries bypass
+  window-system swap hooks and how to hook the middleware's common frame-present
+  routine instead, defensive shader-source injection, self-reporting
   heuristics, GL state hygiene, the two-pass shell and the geometry rules that
   decide whether it looks right, capping additive brightness, rollback
   discipline and artifact verification. Read it before starting any
@@ -709,6 +722,47 @@ subscribe through the runtime ABI with `RuntimeListener<Event>`.
   Read it before implementing projective aperture composition, remote-region views, or any
   feature that must make another loaded world appear inside the current frame without a
   stencil pass or a second scene render.
+- `references/draw-call-replay-reflections.md` — **planar mirrors and live second views by
+  recording and replaying the engine's own GL draw calls** (no mod names, engine function
+  names, uniform names or addresses): vanilla carrier pairing (a frame plus an item pane)
+  for server-safe zero-packet activation and clean teardown, mapping a reference design's
+  roles before reverse engineering, narrow engine hooks (camera actor scope bracket,
+  vtable-checked block-entity discovery, frustum tests widened only for matching camera/
+  frustum identity, temporary span swap + batch exclusion + model-lift for first-person
+  body, hiding the vanilla item only while mirrors draw), graphics pointer takeover
+  (import relocation slots + verified middleware cached pointers + procedure-address
+  lookup hook, extension alias normalization, atomic commit and rollback, private driver
+  table for own passes), uniform-delta recording without GPU-buffer copies, terrain
+  fingerprint and section-grid heuristics, affine test for model-view-projection matching,
+  hard/soft world-pass boundaries with previous-frame hysteresis, cross-thread snapshot
+  matching by section-grid voting, folded-space cull paths, oblique near plane across depth
+  conventions, split view/projection matrix rewriting that keeps view rigid, cropped-target
+  viewports, early vs final composite and stencil-partitioned foreground translucency, GPU
+  occlusion queries, feedback-free depth-fog post-pass, device state restoration and
+  context-loss handling, diagnostic status/frame-outline dumps, and ship checklist. Read
+  it before building a mirror, reflective surface, second-camera render target or any
+  feature that re-renders the main world pass from another camera.
+- `references/native-addon-bridge.md` — **native mod ↔ behavior/resource pack add-on
+  bridging and control** (no mod names, engine internal names, offsets or versions):
+  authority split (script owns damage/items/crafting, native owns presentation/feel),
+  `.levipack` + `.mcaddon` association via BP dependency on RP UUID and dynamic canonical
+  item-ID maps; native→script custom commands over engine-built command-request packets
+  (packet factory `shared_ptr` sret convention, confirming payload offsets from packet
+  serializers, bounded drop-oldest queues, frame pump gated on non-menu state, Script API
+  custom command `permissionLevel` open + `cheatsRequired: false`, callback wrapper with
+  `system.run` deferral and re-checked held item, token-bucket rate limits, server session
+  distance/age/block-type checks); script→native `/scriptevent` tokens intercepted in the
+  command's execution hook with libc++ SSO-safe string reads, session-channel prefix
+  isolation, compact integer tuple parsing and always forwarding to original; four-step
+  random-channel challenge-response handshake and reset on channel change; dual-track UI
+  takeover vs full Script API form fallback with `UserBusy` retry and per-player tick
+  dedup; invisible-Unicode title codes driving JSON-UI visibility bindings and vanilla
+  title alpha animation on plain clients without native; resource pack as shared data
+  archive (`ZIP_STORED`, native CRC32/size-capped/path-safe zip reader, multi-root
+  candidate directory search) and build-time dependency-aware variant pruning plus
+  dual-track local/server-broadcast audio and rate-limited particles; optional C ABI
+  provider APIs between native libraries. Read it whenever native code must talk to a
+  Script API add-on or drive a Script-controlled feature.
 
 - `references/host-side-verification-harnesses.md` — **prove native-mod behaviour on the host
   when the device is unavailable or too slow to iterate**: matching each risk to the cheapest
@@ -716,11 +770,16 @@ subscribe through the runtime ABI with `RuntimeListener<Event>`.
   expected constants, stateful fake services, call-order contracts, rejection-path checks and
   sanitizer-aware pacing; a software GPU model consuming real draw lists and compared with an
   independent ray-traced oracle using procedural fixtures, tolerance metrics, hard geometric
-  invariants, exhaustive viewpoint sweeps and numerical flicker modelling; and an
-  instruction-level ARM64 emulator that loads real engine routines, patches relocations, stubs
-  imports, controls registers and hidden result pointers, and asserts raw layouts and real
-  consumer behaviour. Read it before trusting a compile, designing a host test, or reporting
-  what remains device-only.
+  invariants, exhaustive viewpoint sweeps and numerical flicker modelling; a **real rendering
+  middleware GLES backend harness** (pinned single-threaded build on Mesa surfaceless EGL)
+  replacing middleware pointer globals, compared against an independent ray tracer on interior
+  pixels and checking exact driver-vs-shadow GL/uniform state after every pass plus bit-identical
+  inactive pixels; an instruction-level ARM64 emulator for selected real routines; and a
+  **full-mod emulator hook-chain harness** loading real game `.so` + real `libc++_shared.so` +
+  your unstripped arm64 mod `.so` with full relocations, scoped code hooks only on import stubs
+  and hooked addresses, an emulated inline-hook manager chaining detour → original → real body,
+  partially pre-filled middleware cached-pointer tables and frame-pacing branch tests. Read it
+  before trusting a compile, designing a host test, or reporting what remains device-only.
 - `references/build-locked-abi-profiles.md` — **one mod, one game build**: the build-id gate, the
   `{name, address, pattern}` table generated with PC-relative immediates masked, the distinction
   between unique search signatures and pinned confirmation patterns, one typed declaration ledger
@@ -748,9 +807,13 @@ subscribe through the runtime ABI with `RuntimeListener<Event>`.
   the address/pointer helper set (`base` / `at` / `fn` / `vfn` / `in_code`), a hook table with
   all-or-nothing rollback, the detour shape (original first, gate after, nothing throws), RAII
   guards for matrix / colour / current-object scope, vtable identity checks and the fail-open
-  shape, threading idioms (`try_to_lock` tick, worker condition variable, join before unhook), the
-  one-settings-table pattern, strict protocol parsing and UTF-16↔UTF-8 handling, the C++ habits
-  worth keeping, and the host tests that catch real mod bugs.
+  shape, threading idioms (`try_to_lock` tick, worker condition variable, join before unhook)
+  plus JNI polling worker lifetime on host overlay flags, paired press/release input-swallow
+  latches, edge+level `HeldInput` capture and epoch/domain/TTL/coalescing action queues,
+  safe 2D GUI slot icon replacement through multi-slot-verified UI render context vtables
+  with texture-ready fallback and alpha batching, the NDK floating-point `from_chars` shim
+  inside inline namespace `__ndk1`, the one-settings-table pattern, strict protocol parsing
+  and UTF-16↔UTF-8 handling, the C++ habits worth keeping, and the host tests that catch real mod bugs.
 - `references/mod-creative-thinking.md` — **the design thinking before the code**: where ideas come
   from (friction, absence, recontext) and the one-sentence test; the ten-second demo; the route
   ladder from settings up to an own renderer and why to take the lowest rung; reuse-before-build

@@ -119,6 +119,52 @@ Practical notes:
 * After an accepted setting change, republish the schema derived from the same settings table so
   the host reflects canonicalized and clamped values. Keep registration, schema publication, and
   draw submission behind separate capability checks.
+* **Why republishing after every non-slider change is mandatory**: the host rebuilds its menu
+  UI from the last schema JSON it received from your module, not by querying your C++ settings
+  struct when the menu reopens. If you apply a toggle or choice in memory but only send the
+  schema once at registration, closing and reopening the menu shows the *old* value while the
+  game uses the new one. Always set the node's current-value field (and `hasCurrentValue`)
+  from your live settings table and resend after non-continuous changes (including resets
+  and preset switches that update many fields at once).
+* **Continuous sliders must not republish mid-drag.** Rebuilding the schema while a finger is
+  on a slider destroys the control and drops touch capture — the user feels the slider "let go".
+  Instead:
+  - Apply the value to in-memory settings and runtime parameters **immediately** so the user
+    sees the effect live while dragging.
+  - Defer **both** disk saving and schema republishing through a worker-thread debounce timer
+    (reset on every change, e.g. ~900 ms after the last event). When the timer fires, save
+    once (temp file + rename) and send one fresh schema carrying the canonicalized value and
+    any derived state (such as the preset choice switching to `"custom"` after a manual
+    quality tweak).
+  - Test this by asserting that rapid slider callbacks change runtime settings at once, write
+    no file and publish no schema during the burst, and after the quiet window save exactly
+    once and publish exactly one updated schema.
+* **Never put a text-input node in your config schema just to display status text.** Some
+  launcher builds crash or mis-handle a `"text"`-type config control emitted from a native
+  schema (text controls are meant for user text input). For read-only status, diagnostics or
+  help lines use the host's dedicated **info/display node type** (the info member of the V2
+  config-control enum in your pinned headers), and use its button node type for one-shot actions
+  such as "refresh diagnostics" or "reset settings". Add a host-schema regression test that
+  walks your emitted schema JSON and asserts no text-input control type appears in it.
+* **Schema ergonomics that cost little and behave well across builds**:
+  - Group controls into a small fixed set of category tabs and set a default category.
+  - Conditional enablement (`enabledWhen` with a truthy condition on a parent toggle key)
+    for dependent settings (border width only when border is on; target frame rate only when
+    adaptive quality is on) keeps menus readable without custom UI code.
+  - Pick choice presentation by option count (segmented buttons for ≤3 options, dropdown for
+    more). Keep explicit enum string values for choices rather than bare integers in the
+    config file so settings survive reorders.
+  - Restrict integer/float input lengths before numeric parsing, write your own locale-free
+    digit parser (accept `,` as decimal separator, emit `.` always — locale-dependent
+    `sscanf` can reject or misread decimals on non-English locales), and clamp to `[min, max]`
+    on every read and write. Damaged JSON should either keep per-field defaults (for invalid
+    individual values in an otherwise valid object) or move the whole unreadable file aside
+    to a `.broken` copy and fall back to defaults — never crash `load()` and never overwrite
+    the user's only copy before reading it.
+  - Detect device language without JNI via the platform property getter on the locale
+    property (falling back to the product default locale property), mapping the language
+    prefix to your supported translation table with English fallback; translate titles,
+    descriptions, choice labels, category labels and status strings from the same table.
 * Keep the callback bodies allocation-light and exception-free; they run on the menu's thread.
 * Every config the user can change should have an in-memory default that matches its declared
   default, or the first frame and the first menu visit disagree.
